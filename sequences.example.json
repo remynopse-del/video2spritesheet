@@ -1,0 +1,7 @@
+{
+  "sequences": [
+    {"name": "front_idle", "start": 0, "end": 120},
+    {"name": "gesture", "start": 121, "end": 240},
+    {"name": "standing_turn", "start": 241, "end": 360}
+  ]
+}
