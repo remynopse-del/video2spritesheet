@@ -47,6 +47,8 @@ for filename in os.listdir(INPUT_DIR):
 
     cap = cv2.VideoCapture(os.path.join(INPUT_DIR, filename))
 
+    source_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+    source_frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     bounds = []
     foot_y = []
     rec = [None, None, None, None]
@@ -95,7 +97,11 @@ for filename in os.listdir(INPUT_DIR):
             "max_x": int(max(b[2] for b in bounds)),
             "max_y": int(max(b[3] for b in bounds))
         },
-        "avg_foot_y": int(np.mean(foot_y))
+        "avg_foot_y": int(np.mean(foot_y)),
+        "source_fps": source_fps,
+        "source_frame_count": source_frame_count,
+        "processed_frame_count": frame_index,
+        "frame_index_base": 0
     }
 
     with open(os.path.join(out_dir, "bounds.json"), "w") as f:
