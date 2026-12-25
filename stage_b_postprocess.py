@@ -1,270 +1,70 @@
-import os
-import cv2
-import json
-import math
-import argparse
+import os, cv2, json, math, argparse
 import numpy as np
 from sklearn.cluster import KMeans
 
-# ---------- ARGUMENTS ----------
-parser = argparse.ArgumentParser(
-    description="Stage B: Post-process RVM output into spritesheets"
-)
+p=argparse.ArgumentParser(description="Timestamp-aware transparent sprite animation exporter")
+p.add_argument("--input-dir",default="intermediate"); p.add_argument("--output-dir",default="output_frames")
+p.add_argument("--sprite-size",type=int,default=128); p.add_argument("--frames-per-row",type=int,default=8)
+p.add_argument("--padding-ratio",type=float,default=.12); p.add_argument("--pixel-scale",type=float,default=.25)
+p.add_argument("--palette-colors",type=int,default=32); p.add_argument("--target-fps",type=float,default=12)
+p.add_argument("--max-frames",type=int,default=0); p.add_argument("--motion-threshold",type=float,default=0)
+p.add_argument("--sequences",default="",help="JSON with sequences: [{name,start,end}], inclusive zero-based source frames")
+a=p.parse_args()
+if a.sprite_size<1 or a.frames_per_row<1 or not 0<a.pixel_scale<=1 or a.target_fps<0 or a.max_frames<0: p.error("Invalid size, scale, FPS or frame cap")
+os.makedirs(a.output_dir,exist_ok=True)
 
-parser.add_argument(
-    "--input-dir",
-    type=str,
-    default="intermediate",
-    help="Directory containing Stage A outputs"
-)
+def stylize(im):
+ h,w=im.shape[:2]; small=cv2.resize(im,(max(1,round(w*a.pixel_scale)),max(1,round(h*a.pixel_scale))),interpolation=cv2.INTER_AREA)
+ mask=small[:,:,3]>0; pix=small[:,:,:3][mask]
+ if a.palette_colors>1 and len(pix)>a.palette_colors:
+  km=KMeans(n_clusters=min(a.palette_colors,len(pix)),n_init=3,random_state=0); labels=km.fit_predict(pix)
+  small[:,:,:3][mask]=np.clip(km.cluster_centers_[labels],0,255).astype(np.uint8)
+ return cv2.resize(small,(w,h),interpolation=cv2.INTER_NEAREST)
 
-parser.add_argument(
-    "--output-dir",
-    type=str,
-    default="output_frames",
-    help="Directory to write spritesheets and processed frames"
-)
+def crop_square(frame,x0,y0,side):
+ h,w=frame.shape[:2]; out=np.zeros((side,side,4),np.uint8)
+ sx0,sy0=max(0,x0),max(0,y0); sx1,sy1=min(w,x0+side),min(h,y0+side)
+ if sx1>sx0 and sy1>sy0:
+  dx,dy=sx0-x0,sy0-y0; out[dy:dy+sy1-sy0,dx:dx+sx1-sx0]=frame[sy0:sy1,sx0:sx1]
+ return out
 
-parser.add_argument(
-    "--sprite-size",
-    type=int,
-    default=128,
-    help="Final width/height of each sprite in pixels (square)"
-)
-
-parser.add_argument(
-    "--frames-per-row",
-    type=int,
-    default=8,
-    help="Number of frames per row in the spritesheet"
-)
-
-parser.add_argument(
-    "--padding-ratio",
-    type=float,
-    default=0.12,
-    help="Extra padding around detected bounds as a fraction of size"
-)
-
-parser.add_argument(
-    "--pixel-scale",
-    type=float,
-    default=0.25,
-    help="Downscale factor for pixel-art effect (e.g. 0.25)"
-)
-
-parser.add_argument(
-    "--palette-colors",
-    type=int,
-    default=32,
-    help="Maximum number of colours for pixel-art quantisation"
-)
-
-parser.add_argument(
-    "--motion-threshold",
-    type=float,
-    default=0.01,
-    help="Minimum alpha change required to keep a frame"
-)
-
-parser.add_argument(
-    "--target-fps",
-    type=int,
-    default=12,
-    help="Target animation FPS after frame skipping (0 disables FPS limiting)"
-)
-
-parser.add_argument(
-    "--max-frames",
-    type=int,
-    default=64,
-    help="Hard cap on number of frames per animation"
-)
-
-args = parser.parse_args()
-
-# ---------- CONFIG ----------
-INPUT_DIR = args.input_dir
-OUTPUT_DIR = args.output_dir
-
-SPRITE_SIZE = args.sprite_size
-FRAMES_PER_ROW = args.frames_per_row
-PADDING_RATIO = args.padding_ratio
-
-PIXEL_SCALE = args.pixel_scale
-PALETTE_COLORS = args.palette_colors
-
-MOTION_THRESHOLD = args.motion_threshold
-TARGET_FPS = args.target_fps
-MAX_FRAMES = args.max_frames
-
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-# ---------- pixel-art quantisation ----------
-def pixel_art(rgba):
-    h, w = rgba.shape[:2]
-
-    small = cv2.resize(
-        rgba,
-        (int(w * PIXEL_SCALE), int(h * PIXEL_SCALE)),
-        interpolation=cv2.INTER_NEAREST
-    )
-
-    alpha = small[:, :, 3]
-    rgb = small[:, :, :3]
-
-    fg = rgb[alpha > 0]
-    if len(fg) > PALETTE_COLORS:
-        kmeans = KMeans(n_clusters=PALETTE_COLORS, n_init=3)
-        labels = kmeans.fit_predict(fg)
-        palette = np.uint8(kmeans.cluster_centers_)
-        rgb[alpha > 0] = palette[labels]
-
-    small[:, :, :3] = rgb
-
-    return cv2.resize(
-        small,
-        (w, h),
-        interpolation=cv2.INTER_NEAREST
-    )
-
-# ---------- process each animation ----------
-for name in os.listdir(INPUT_DIR):
-    src_dir = os.path.join(INPUT_DIR, name)
-    frames_dir = os.path.join(src_dir, "frames_rgba")
-    bounds_path = os.path.join(src_dir, "bounds.json")
-
-    if not os.path.isdir(frames_dir) or not os.path.exists(bounds_path):
-        continue
-
-    with open(bounds_path) as f:
-        meta = json.load(f)
-
-    b = meta["global_bounds"]
-    foot_y = meta["avg_foot_y"]
-
-    out_dir = os.path.join(OUTPUT_DIR, name)
-    out_frames_dir = os.path.join(out_dir, "frames")
-    os.makedirs(out_frames_dir, exist_ok=True)
-
-    frame_files = sorted(os.listdir(frames_dir))
-    loaded_frames = []
-    alpha_list = []
-
-    for fname in frame_files:
-        frame = cv2.imread(
-            os.path.join(frames_dir, fname),
-            cv2.IMREAD_UNCHANGED
-        )
-        loaded_frames.append(frame)
-        alpha_list.append(frame[:, :, 3].astype(np.float32) / 255.0)
-
-    if not alpha_list:
-        continue
-
-    # ---------- motion-based + loop-friendly frame skipping ----------
-    selected_indices = [0]
-    prev_alpha = alpha_list[0]
-
-    for i in range(1, len(alpha_list) - 1):
-        alpha = alpha_list[i]
-        diff = np.mean(np.abs(alpha - prev_alpha))
-        if diff > MOTION_THRESHOLD:
-            selected_indices.append(i)
-            prev_alpha = alpha
-
-    if len(alpha_list) > 1:
-        selected_indices.append(len(alpha_list) - 1)
-
-    # ---------- FPS-based downsampling ----------
-    if TARGET_FPS > 0 and len(selected_indices) > TARGET_FPS:
-        step = max(1, len(selected_indices) // TARGET_FPS)
-        selected_indices = selected_indices[::step]
-
-    # ---------- enforce MAX_FRAMES ----------
-    if len(selected_indices) > MAX_FRAMES:
-        step = len(selected_indices) / MAX_FRAMES
-        selected_indices = [
-            selected_indices[int(i * step)]
-            for i in range(MAX_FRAMES)
-        ]
-
-    # ---------- crop & resize ----------
-    min_x, min_y, max_x, max_y = b.values()
-    w = max_x - min_x
-    h = max_y - min_y
-
-    min_x -= int(w * PADDING_RATIO)
-    max_x += int(w * PADDING_RATIO)
-    min_y -= int(h * PADDING_RATIO)
-    max_y += int(h * PADDING_RATIO)
-
-    size = max(max_x - min_x, max_y - min_y)
-    cx = (min_x + max_x) // 2
-    cy = (min_y + max_y) // 2
-
-    min_x = max(0, cx - size // 2)
-    min_y = max(0, cy - size // 2)
-    max_x = min(loaded_frames[0].shape[1], min_x + size)
-    max_y = min(loaded_frames[0].shape[0], min_y + size)
-
-    processed = []
-
-    for i, idx in enumerate(selected_indices):
-        frame = loaded_frames[idx]
-        crop = frame[min_y:max_y, min_x:max_x]
-        sprite = cv2.resize(
-            crop,
-            (SPRITE_SIZE, SPRITE_SIZE),
-            interpolation=cv2.INTER_AREA
-        )
-        sprite = pixel_art(sprite)
-
-        cv2.imwrite(
-            os.path.join(out_frames_dir, f"frame_{i:05d}.png"),
-            sprite
-        )
-        processed.append(sprite)
-
-    # ---------- build spritesheet ----------
-    rows = math.ceil(len(processed) / FRAMES_PER_ROW)
-    sheet = np.zeros(
-        (rows * SPRITE_SIZE, FRAMES_PER_ROW * SPRITE_SIZE, 4),
-        dtype=np.uint8
-    )
-
-    for i, sprite in enumerate(processed):
-        r, c = divmod(i, FRAMES_PER_ROW)
-        sheet[
-            r * SPRITE_SIZE:(r + 1) * SPRITE_SIZE,
-            c * SPRITE_SIZE:(c + 1) * SPRITE_SIZE
-        ] = sprite
-
-    cv2.imwrite(
-        os.path.join(out_dir, f"{name}_spritesheet.png"),
-        sheet
-    )
-
-    # ---------- pivot calculation ----------
-    pivot_y = int((foot_y - min_y) / size * SPRITE_SIZE)
-
-    with open(os.path.join(out_dir, f"{name}_meta.json"), "w") as f:
-        json.dump(
-            {
-                "sprite_size": SPRITE_SIZE,
-                "frames": len(processed),
-                "frames_per_row": FRAMES_PER_ROW,
-                "pivot": {
-                    "x": SPRITE_SIZE // 2,
-                    "y": pivot_y
-                }
-            },
-            f,
-            indent=2
-        )
-
-    print(
-        f"Processed {name}: "
-        f"{len(processed)} frames, "
-        f"pivot=({SPRITE_SIZE // 2}, {pivot_y})"
-    )
+for name in sorted(os.listdir(a.input_dir)):
+ root=os.path.join(a.input_dir,name); fd=os.path.join(root,"frames_rgba"); bp=os.path.join(root,"bounds.json")
+ if not os.path.isdir(fd) or not os.path.isfile(bp): continue
+ meta=json.load(open(bp,encoding="utf8")); files=sorted(x for x in os.listdir(fd) if x.lower().endswith(".png"))
+ if not files: continue
+ fps=float(meta.get("source_fps") or 30); fps=fps if fps>0 else 30
+ if a.sequences:
+  spec=json.load(open(a.sequences,encoding="utf8")); seqs=spec.get("sequences",spec) if isinstance(spec,dict) else spec
+ else: seqs=[{"name":name,"start":0,"end":len(files)-1}]
+ b=meta["global_bounds"]; px=round((b["max_x"]-b["min_x"]+1)*a.padding_ratio); py=round((b["max_y"]-b["min_y"]+1)*a.padding_ratio)
+ l,r=int(b["min_x"])-px,int(b["max_x"])+px; t,bt=int(b["min_y"])-py,int(b["max_y"])+py
+ side=max(r-l+1,bt-t+1); cx=(l+r)//2; foot=int(meta.get("avg_foot_y",bt)); x0=cx-side//2; y0=foot+py-side+1
+ pivot=int(np.clip((foot-y0)/side*a.sprite_size,0,a.sprite_size-1))
+ for s in seqs:
+  start=max(0,int(s["start"])); end=min(len(files)-1,int(s["end"]))
+  if end<start: continue
+  step=max(1,round(fps/a.target_fps)) if a.target_fps>0 else 1
+  ids=list(range(start,end+1,step))
+  if ids and ids[-1]!=end: ids.append(end)
+  if a.max_frames and len(ids)>a.max_frames:
+   ids=[ids[int(round(i))] for i in np.linspace(0,len(ids)-1,a.max_frames)]
+  chosen=[]; prev=None
+  for idx in ids:
+   im=cv2.imread(os.path.join(fd,files[idx]),cv2.IMREAD_UNCHANGED)
+   if im is None or im.ndim!=3 or im.shape[2]!=4: continue
+   al=im[:,:,3].astype(np.float32)/255
+   if prev is not None and a.motion_threshold>0 and np.mean(np.abs(al-prev))<a.motion_threshold and idx!=ids[-1]: continue
+   chosen.append((idx,im)); prev=al
+  if not chosen: continue
+  sn=str(s["name"]); out=os.path.join(a.output_dir,name,sn); fr=os.path.join(out,"frames"); os.makedirs(fr,exist_ok=True); sprites=[]
+  for j,(idx,im) in enumerate(chosen):
+   sp=stylize(cv2.resize(crop_square(im,x0,y0,side),(a.sprite_size,a.sprite_size),interpolation=cv2.INTER_AREA))
+   cv2.imwrite(os.path.join(fr,f"frame_{j:05d}.png"),sp); sprites.append(sp)
+  rows=math.ceil(len(sprites)/a.frames_per_row); sheet=np.zeros((rows*a.sprite_size,a.frames_per_row*a.sprite_size,4),np.uint8)
+  for j,sp in enumerate(sprites):
+   yy,xx=divmod(j,a.frames_per_row); sheet[yy*a.sprite_size:(yy+1)*a.sprite_size,xx*a.sprite_size:(xx+1)*a.sprite_size]=sp
+  cv2.imwrite(os.path.join(out,sn+"_spritesheet.png"),sheet)
+  mapping=[{"output_frame":j,"source_frame":idx,"time_seconds":round(idx/fps,4)} for j,(idx,_) in enumerate(chosen)]
+  json.dump({"sprite_size":a.sprite_size,"frames":len(sprites),"frames_per_row":a.frames_per_row,"source_fps":fps,"target_fps":a.target_fps or fps,"source_frame_range":{"start":start,"end":end},"pivot":{"x":a.sprite_size//2,"y":pivot},"frame_map":mapping},open(os.path.join(out,sn+"_meta.json"),"w",encoding="utf8"),indent=2)
+  print(f"{name}/{sn}: {len(sprites)} frames; pivot y={pivot}")
